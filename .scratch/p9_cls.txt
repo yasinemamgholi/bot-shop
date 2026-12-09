@@ -1,0 +1,12 @@
+@dataclass(frozen=True)
+class AdminView:
+    admin: Admin
+    roles: list[Role]
+    permissions: frozenset[Permission]
+
+
+@dataclass(frozen=True)
+class RoleView:
+    role: Role
+    permissions: frozenset[Permission]
+    members: int

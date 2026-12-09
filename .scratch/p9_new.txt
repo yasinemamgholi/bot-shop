@@ -1,0 +1,64 @@
+    # ---------- read models for the admin UI ----------
+
+    async def list_admins(self, actor_id: int) -> list[AdminView]:
+        await self.require(actor_id, Permission.ADMIN_MANAGE)
+        admins = (await self._s.scalars(select(Admin).order_by(Admin.id))).all()
+        return [await self._admin_view(a) for a in admins]
+
+    async def get_admin(self, actor_id: int, admin_id: int) -> AdminView:
+        await self.require(actor_id, Permission.ADMIN_MANAGE)
+        admin = await self._s.get(Admin, admin_id)
+        if admin is None:
+            raise NotFound("Administrator not found", fa="⚠️ ادمین پیدا نشد.")
+        return await self._admin_view(admin)
+
+    async def _admin_view(self, admin: Admin) -> AdminView:
+        roles = (await self._s.scalars(
+            select(Role).join(AdminRole, AdminRole.role_id == Role.id)
+            .where(AdminRole.admin_id == admin.id).order_by(Role.name))).all()
+        return AdminView(admin, list(roles), await self._admin_role_permissions(admin.id))
+
+    async def list_roles(self, actor_id: int) -> list[RoleView]:
+        """Roles for the role screen (ROLE_MANAGE) or for assigning to admins (ADMIN_MANAGE)."""
+        have = await self.permissions_of(actor_id)
+        if not have & {Permission.ROLE_MANAGE, Permission.ADMIN_MANAGE}:
+            raise PermissionDenied("missing permission")
+        roles = (await self._s.scalars(select(Role).order_by(Role.name))).all()
+        return [await self._role_view(r) for r in roles]
+
+    async def get_role(self, actor_id: int, role_id: int) -> RoleView:
+        await self.require(actor_id, Permission.ROLE_MANAGE)
+        role = await self._s.get(Role, role_id)
+        if role is None:
+            raise NotFound("Role not found", fa="⚠️ نقش پیدا نشد.")
+        return await self._role_view(role)
+
+    async def _role_view(self, role: Role) -> RoleView:
+        known = {p.value for p in Permission}
+        perms = frozenset(Permission(p) for p in (await self._s.scalars(
+            select(RolePermission.permission).where(RolePermission.role_id == role.id))).all() if p in known)
+        members = await self._s.scalar(
+            select(func.count()).select_from(AdminRole).where(AdminRole.role_id == role.id)) or 0
+        return RoleView(role, perms, members)
+
+    async def toggle_role_permission(self, actor_id: int, role_id: int, permission: Permission) -> frozenset[Permission]:
+        """Flip one permission of a role, using the full check/lock protocol of set_role_permissions."""
+        await self.require(actor_id, Permission.ROLE_MANAGE)
+        current = await self._role_permissions(role_id, exclusive=True)
+        wanted = current - {permission} if permission in current else current | {permission}
+        await self.set_role_permissions(actor_id, role_id, wanted)
+        return wanted
+
+    async def toggle_admin_role(self, actor_id: int, admin_id: int, role_id: int) -> bool:
+        """Assign the role if missing, revoke it if present. Returns True when it is now assigned."""
+        await self.require(actor_id, Permission.ADMIN_MANAGE)
+        admin = await self._s.get(Admin, admin_id)
+        if admin is None:
+            raise NotFound("Administrator not found", fa="⚠️ ادمین پیدا نشد.")
+        has = await self._s.scalar(select(AdminRole.role_id).where(
+            AdminRole.admin_id == admin.id, AdminRole.role_id == role_id))
+        if has is None:
+            await self.assign_role(actor_id, admin.telegram_id, role_id)
+            return True
+        await self.revoke_role(actor_id, admin.telegram_id, role_id)
+        return False
